@@ -34,12 +34,14 @@ DATA_FILE = os.environ.get("DATA_FILE", "data.json")
 ALLOWED_USERS = {
     int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()
 }
-DEFAULT_INSTANCES = [  # Nitter is mostly dead in 2026; these were reported working in late 2026
-    "https://nitter.mie.foundation",
+DEFAULT_INSTANCES = [  # from the cmj Nitter gist; instances behind Cloudflare/DogWAF are left out (they block bots)
     "https://nitter.mizuki.st",
-    "https://nitter.poast.org",
-    "https://nitter.privacydev.net",
+    "https://nitter.mie.foundation",
     "https://nitter.tiekoetter.com",
+    "https://xnologin.com",
+    "https://nitter.meowing.monster",
+    "https://nitter.xitter.cc",
+    "https://shi.meowing.de",
 ]
 INSTANCES = [
     i.strip().rstrip("/")
@@ -256,12 +258,24 @@ def fetch_nitter(inst, username):
     return parse_rss(raw, username, inst)
 
 
-def sources(username):
-    """(label, callable) in the order they are tried."""
-    out = [("x-embed", lambda: fetch_syndication(username))]
+COOLDOWN = 600          # seconds to skip a source after it fails
+BAD_UNTIL = {}          # label -> unix time until which the source is skipped
+
+
+def sources(username, all_=False):
+    """(label, callable) in the order they are tried: last-known-good first, then the
+    other instances in random order, X's embed last (it rate-limits shared IPs).
+    Sources that failed recently are skipped unless all_=True or nothing else is left."""
     inst = INSTANCES[:]
     random.shuffle(inst)
-    out += [(urllib.parse.urlparse(i).hostname, (lambda i=i: fetch_nitter(i, username))) for i in inst]
+    out = [(urllib.parse.urlparse(i).hostname, (lambda i=i: fetch_nitter(i, username))) for i in inst]
+    out.append(("x-embed", lambda: fetch_syndication(username)))
+    best = state.data.get("best")
+    out.sort(key=lambda it: 0 if it[0] == best else 1)  # stable: keeps the shuffle for the rest
+    if not all_:
+        now = time.time()
+        usable = [it for it in out if BAD_UNTIL.get(it[0], 0) <= now]
+        out = usable or out
     return out
 
 
@@ -272,10 +286,16 @@ def fetch_feed(username):
         try:
             tweets = fn()
             if tweets:
+                BAD_UNTIL.pop(label, None)
+                if state.data.get("best") != label:
+                    state.data["best"] = label  # remembered across runs; changes rarely
+                    state.save()
                 return tweets
             errors.append(f"{label}: empty")
+            BAD_UNTIL[label] = time.time() + COOLDOWN
         except Exception as e:
             errors.append(f"{label}: {_short_err(e)}")
+            BAD_UNTIL[label] = time.time() + COOLDOWN
             log.warning("%s failed for @%s: %s", label, username, e)
     raise RuntimeError("; ".join(errors))
 
@@ -598,7 +618,7 @@ def handle_message(msg, is_channel_post=False):
         if not u:
             return reply("Usage: /test <code>username</code>")
         lines = []
-        for label, fn in sources(u):
+        for label, fn in sources(u, all_=True):
             try:
                 n = len(fn())
                 lines.append(f"✅ {label}: {n} posts")
