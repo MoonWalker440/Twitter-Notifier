@@ -58,6 +58,17 @@ In the bot chat:
 
 You can also just post `/add username` inside the channel itself (as admin) and then delete the message.
 
+### Groups and topics
+
+1. Add the bot to your group (making it an admin is recommended so it can always post).
+2. A group admin sends `/add username` in the group. In a **topic-enabled group**, send it *inside the topic*
+   where you want the posts. Every topic keeps its own list, and the General topic works too.
+3. `/remove username`, `/list`, `/latest username` work the same way, per group or topic.
+
+Only group admins can change things (or only the users in `ALLOWED_USER_IDS`, if you set it; in that mode the bot
+also leaves any group that someone else adds it to). If a topic is deleted or the bot is removed, its
+subscriptions are cleaned up automatically. Commands addressed to another bot (`/add@OtherBot`) are ignored.
+
 ## Notes
 
 - Following an account starts from *now*: only posts made after you add it are sent (no flood of old tweets).
