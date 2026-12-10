@@ -91,8 +91,8 @@ class State:
                 json.dump(self.data, f, indent=2)
             os.replace(tmp, self.path)
 
-    def dest(self, chat_id, owner=None, create=True):
-        key = str(chat_id)
+    def dest(self, chat_id, owner=None, create=True, thread=None):
+        key = f"{chat_id}:{thread}" if thread else str(chat_id)
         with self.lock:
             d = self.data["dests"].get(key)
             if d is None and create:
@@ -330,17 +330,18 @@ def format_tweet(t):
     )
 
 
-def post_tweet(chat_id, t):
+def post_tweet(chat_id, t, thread=None):
     text = format_tweet(t)
+    kw = {"message_thread_id": thread} if thread else {}
     if t.images and len(text) <= 1000:  # caption limit is 1024
         try:
-            tg("sendPhoto", chat_id=chat_id, photo=t.images[0], caption=text, parse_mode="HTML")
+            tg("sendPhoto", chat_id=chat_id, photo=t.images[0], caption=text, parse_mode="HTML", **kw)
             return
         except TgError as e:
-            if e.code in (403, 404) or "chat not found" in e.desc:
+            if e.code in (403, 404) or any(x in e.desc for x in ("chat not found", "thread not found")):
                 raise
             log.info("photo failed (%s); falling back to text", e)
-    send(chat_id, text, preview_off=False if t.images else True)
+    send(chat_id, text, preview_off=False if t.images else True, **kw)
 
 
 # --------------------------------------------------------------------------- #
@@ -378,13 +379,17 @@ def deliver(user, tweets):
         new = [t for t in tweets if int(t.id) > last][:MAX_PER_CYCLE]
         for t in reversed(new):  # oldest first
             try:
-                post_tweet(int(cid), t)
+                chat_part, _, thread_part = cid.partition(":")
+                post_tweet(int(chat_part), t, int(thread_part) if thread_part else None)
                 d["subs"][user] = t.id
                 state.save()
             except TgError as e:
                 log.warning("send to %s failed: %s", cid, e)
-                if e.code in (403, 400) and ("chat not found" in e.desc or "kicked" in e.desc
-                                             or "not a member" in e.desc or e.code == 403):
+                if e.code == 403 or any(x in e.desc for x in
+                                        ("chat not found", "kicked", "not a member", "upgraded to a supergroup")):
+                    # bot removed from the whole chat: drop every topic of it
+                    dead.extend(k for k in list(state.data["dests"]) if k.split(":")[0] == cid.split(":")[0])
+                elif "thread not found" in e.desc:  # that topic was deleted
                     dead.append(cid)
                 break
             time.sleep(0.4)
@@ -414,6 +419,9 @@ HELP = (
     "3. Use /add <code>username</code> channel\n"
     "/unsetchannel – unlink the channel\n"
     "You can also post <code>/add username</code> directly inside the channel.\n\n"
+    "<b>Groups &amp; topics</b>\n"
+    "Add the bot to a group (admin recommended), then group admins can use /add, /remove, /list, /latest there.\n"
+    "In a topic-enabled group, run /add <b>inside the topic</b> you want the posts in; each topic has its own list.\n\n"
     "/test <code>username</code> – check which sources work\n/status – bot info"
 )
 
@@ -427,6 +435,55 @@ def parse_username(arg):
     return arg if USERNAME_RE.match(arg) else None
 
 
+BOT_USERNAME = ""
+ANON_ADMIN_ID = 1087968824  # Telegram's "GroupAnonymousBot"
+
+
+def can_manage_group(chat_id, msg):
+    """Who may change subscriptions in a group."""
+    sender = msg.get("from") or {}
+    uid = sender.get("id")
+    if ALLOWED_USERS:  # private-bot mode: only the listed users, anywhere
+        return uid in ALLOWED_USERS
+    if uid == ANON_ADMIN_ID or (msg.get("sender_chat") or {}).get("id") == chat_id:
+        return True  # admin posting anonymously
+    try:
+        return tg("getChatMember", chat_id=chat_id, user_id=uid)["status"] in ("creator", "administrator")
+    except TgError:
+        return False
+
+
+def handle_my_chat_member(upd):
+    """Bot was added to / removed from a group."""
+    chat = upd["chat"]
+    if chat.get("type") not in ("group", "supergroup"):
+        return
+    new = upd["new_chat_member"]["status"]
+    old = upd["old_chat_member"]["status"]
+    adder = (upd.get("from") or {}).get("id")
+    if new in ("left", "kicked"):
+        with state.lock:
+            for k in [k for k in state.data["dests"] if k.split(":")[0] == str(chat["id"])]:
+                del state.data["dests"][k]
+            state.save()
+        return
+    if old in ("left", "kicked") and new in ("member", "administrator"):
+        if ALLOWED_USERS and adder not in ALLOWED_USERS:
+            try:
+                tg("leaveChat", chat_id=chat["id"])
+            except TgError:
+                pass
+            return
+        try:
+            send(chat["id"],
+                 "👋 <b>Twitter/X Notifier</b> is here.\n"
+                 "Group admins: send /add <code>username</code> to follow an account here.\n"
+                 "In a topic group, send it <b>inside the topic</b> where you want the posts.\n"
+                 "/help for everything.")
+        except TgError:
+            pass
+
+
 def handle_message(msg, is_channel_post=False):
     chat = msg["chat"]
     chat_id = chat["id"]
@@ -434,27 +491,42 @@ def handle_message(msg, is_channel_post=False):
     if not text.startswith("/"):
         return
     user_id = (msg.get("from") or {}).get("id")
-    if not is_channel_post and ALLOWED_USERS and user_id not in ALLOWED_USERS:
-        send(chat_id, "⛔ You're not allowed to use this bot.")
-        return
+    is_group = chat.get("type") in ("group", "supergroup")
+    # topic id only counts in real forum topics (plain replies also carry a thread id)
+    thread = msg.get("message_thread_id") if (is_group and msg.get("is_topic_message")) else None
 
     parts = text.split()
-    cmd = parts[0].split("@")[0].lower()
+    name, _, target = parts[0].partition("@")
+    if target and BOT_USERNAME and target.lower() != BOT_USERNAME.lower():
+        return  # command meant for another bot in the group
+    cmd = name.lower()
     args = parts[1:]
     in_channel = is_channel_post or chat.get("type") == "channel"
 
+    if not is_channel_post and not is_group and ALLOWED_USERS and user_id not in ALLOWED_USERS:
+        send(chat_id, "⛔ You're not allowed to use this bot.")
+        return
+
     def reply(t):
-        send(chat_id, t)
+        send(chat_id, t, **({"message_thread_id": thread} if thread else {}))
 
     if cmd in ("/start", "/help"):
         return reply(HELP)
+
+    if is_group and cmd != "/list" and not can_manage_group(chat_id, msg):
+        if cmd in ("/add", "/remove", "/latest", "/test", "/status", "/setchannel", "/unsetchannel"):
+            return reply("⛔ Only group admins can use this command.")
+        return
 
     # Resolve which destination a subscription command acts on
     wants_channel = bool(args) and args[-1].lower() in ("channel", "ch")
     if wants_channel:
         args = args[:-1]
+    dest_thread = None
     if in_channel:
         dest_id, owner = chat_id, None
+    elif is_group:
+        dest_id, owner, dest_thread = chat_id, user_id, thread
     elif wants_channel:
         dest_id = state.data["channels"].get(str(user_id))
         owner = user_id
@@ -474,17 +546,18 @@ def handle_message(msg, is_channel_post=False):
         except Exception as e:
             return reply(f"❌ Couldn't load @{html.escape(u)} right now ({html.escape(str(e)[:400])}). "
                          "Check the username or try again later.")
-        d = state.dest(dest_id, owner)
+        d = state.dest(dest_id, owner, thread=dest_thread)
         d["subs"][u] = tweets[0].id if tweets else "0"  # start from "now", don't flood
         state.save()
-        where = "this channel" if in_channel else ("your channel" if wants_channel else "this chat")
+        where = ("this channel" if in_channel else "this topic" if dest_thread else "this group" if is_group
+                 else "your channel" if wants_channel else "this chat")
         return reply(f"✅ Following <b>@{html.escape(u)}</b> in {where}. New posts will appear here.")
 
     if cmd == "/remove":
         if not args:
             return reply("Usage: /remove <code>username</code> [channel]")
         u = parse_username(args[0])
-        d = state.dest(dest_id, create=False)
+        d = state.dest(dest_id, create=False, thread=dest_thread)
         if u and d and u in d["subs"]:
             del d["subs"][u]
             state.save()
@@ -492,9 +565,10 @@ def handle_message(msg, is_channel_post=False):
         return reply("You aren't following that account there.")
 
     if cmd == "/list":
-        mine = [("this chat", state.dest(chat_id, create=False))]
+        label0 = "this topic" if thread else "this group" if is_group else "this chat"
+        mine = [(label0, state.dest(chat_id, create=False, thread=thread))]
         ch = state.data["channels"].get(str(user_id))
-        if ch and not in_channel:
+        if ch and not in_channel and not is_group:
             mine.append(("your channel", state.dest(ch, create=False)))
         lines = []
         for label, d in mine:
@@ -516,7 +590,7 @@ def handle_message(msg, is_channel_post=False):
         if not tweets:
             return reply("No posts found.")
         for t in reversed(tweets):
-            post_tweet(chat_id, t)
+            post_tweet(chat_id, t, thread)
         return
 
     if cmd == "/test":
@@ -533,7 +607,7 @@ def handle_message(msg, is_channel_post=False):
         return reply("<b>Source check for @%s</b>\n" % html.escape(u) + "\n".join(lines))
 
     if cmd == "/setchannel":
-        if in_channel:
+        if in_channel or is_group:
             return reply("Run /setchannel in a private chat with the bot.")
         if not args:
             return reply("Usage: /setchannel <code>@yourchannel</code> (or the numeric id)")
@@ -581,6 +655,8 @@ def main():
     if not BOT_TOKEN:
         sys.exit("Set the BOT_TOKEN environment variable (get one from @BotFather).")
     me = tg("getMe")
+    global BOT_USERNAME
+    BOT_USERNAME = me["username"]
     log.info("Logged in as @%s", me["username"])
     try:
         tg("deleteWebhook")  # getUpdates doesn't work while a webhook is set
@@ -598,7 +674,7 @@ def main():
                 break
             poll_t = int(min(30, remaining - 2))
         try:
-            params = {"timeout": poll_t, "allowed_updates": ["message", "channel_post"]}
+            params = {"timeout": poll_t, "allowed_updates": ["message", "channel_post", "my_chat_member"]}
             if offset:
                 params["offset"] = offset
             updates = tg("getUpdates", _timeout=poll_t + 15, **params)
@@ -613,6 +689,8 @@ def main():
                     handle_message(u["message"])
                 elif "channel_post" in u:
                     handle_message(u["channel_post"], is_channel_post=True)
+                elif "my_chat_member" in u:
+                    handle_my_chat_member(u["my_chat_member"])
             except Exception:
                 log.exception("handler error")
         if updates:
