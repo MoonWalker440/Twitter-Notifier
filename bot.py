@@ -34,12 +34,12 @@ DATA_FILE = os.environ.get("DATA_FILE", "data.json")
 ALLOWED_USERS = {
     int(x) for x in os.environ.get("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x.isdigit()
 }
-DEFAULT_INSTANCES = [
-    "https://nitter.net",
+DEFAULT_INSTANCES = [  # Nitter is mostly dead in 2026; these were reported working in late 2026
+    "https://nitter.mie.foundation",
+    "https://nitter.mizuki.st",
     "https://nitter.poast.org",
     "https://nitter.privacydev.net",
     "https://nitter.tiekoetter.com",
-    "https://xcancel.com",
 ]
 INSTANCES = [
     i.strip().rstrip("/")
@@ -49,7 +49,7 @@ INSTANCES = [
 # 0 = run forever (VPS/Docker). >0 = run that many seconds then exit (GitHub Actions).
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "0"))
 MAX_PER_CYCLE = 5  # max new tweets sent per account per cycle (anti-flood)
-USER_AGENT = "Mozilla/5.0 (compatible; TwitterNotifierBot/1.0)"
+USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout
@@ -182,24 +182,102 @@ class Tweet:
         self.kind, self.ts = kind, ts  # kind: tweet | retweet | reply
 
 
+def _short_err(e):
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}"
+    if isinstance(e, urllib.error.URLError):
+        return "unreachable"
+    if isinstance(e, (ET.ParseError, ValueError)):
+        return "bad/blocked response"
+    return type(e).__name__
+
+
+def fetch_syndication(username):
+    """X's public embed timeline (no login). Parses the JSON embedded in the page."""
+    req = urllib.request.Request(
+        f"https://syndication.twitter.com/srv/timeline-profile/screen-name/{username}",
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en"},
+    )
+    with urllib.request.urlopen(req, timeout=12) as r:
+        page = r.read().decode("utf-8", "replace")
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    if not m:
+        raise ValueError("no timeline data")
+    return parse_syndication(json.loads(m.group(1)), username)
+
+
+def parse_syndication(data, username):
+    found = {}
+
+    def walk(o):
+        if isinstance(o, dict):
+            if "id_str" in o and isinstance(o.get("user"), dict) and ("full_text" in o or "text" in o):
+                found[o["id_str"]] = o
+                return  # don't descend: avoids picking up quoted tweets as separate posts
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(data)
+    out = []
+    for tid, o in found.items():
+        src = o.get("retweeted_status") if isinstance(o.get("retweeted_status"), dict) else o
+        text = src.get("full_text") or src.get("text") or ""
+        ent = src.get("entities") or {}
+        for u in ent.get("urls", []) or []:
+            text = text.replace(u.get("url", "\0"), u.get("expanded_url") or u.get("url", ""))
+        media = (src.get("extended_entities") or {}).get("media") or ent.get("media") or []
+        for md in media:
+            text = text.replace(md.get("url", "\0"), "")
+        text = html.unescape(text).strip()
+        images = [md["media_url_https"] for md in media if md.get("media_url_https")][:1]
+        kind = "tweet"
+        if src is not o:
+            kind = "retweet"
+            text = f"@{src['user'].get('screen_name', '')}: {text}"
+        elif o.get("in_reply_to_status_id_str"):
+            kind = "reply"
+        u = o["user"]
+        scr = u.get("screen_name") or username
+        out.append(Tweet(tid, scr, u.get("name") or scr, text,
+                         f"https://x.com/{scr}/status/{tid}", images, kind, o.get("created_at", "")))
+    if not out:
+        raise ValueError("empty timeline")
+    out.sort(key=lambda t: int(t.id), reverse=True)
+    return out
+
+
+def fetch_nitter(inst, username):
+    req = urllib.request.Request(f"{inst}/{username}/rss", headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        raw = r.read()
+    return parse_rss(raw, username, inst)
+
+
+def sources(username):
+    """(label, callable) in the order they are tried."""
+    out = [("x-embed", lambda: fetch_syndication(username))]
+    inst = INSTANCES[:]
+    random.shuffle(inst)
+    out += [(urllib.parse.urlparse(i).hostname, (lambda i=i: fetch_nitter(i, username))) for i in inst]
+    return out
+
+
 def fetch_feed(username):
-    """Try each Nitter instance until one returns a valid feed. Returns list[Tweet]."""
-    order = INSTANCES[:]
-    random.shuffle(order)
-    last_err = None
-    for inst in order:
+    """Try every source until one works. Returns list[Tweet] (newest first)."""
+    errors = []
+    for label, fn in sources(username):
         try:
-            req = urllib.request.Request(
-                f"{inst}/{username}/rss", headers={"User-Agent": USER_AGENT}
-            )
-            with urllib.request.urlopen(req, timeout=15) as r:
-                raw = r.read()
-            tweets = parse_rss(raw, username, inst)
-            return tweets
+            tweets = fn()
+            if tweets:
+                return tweets
+            errors.append(f"{label}: empty")
         except Exception as e:
-            last_err = e
-            log.warning("instance %s failed for @%s: %s", inst, username, e)
-    raise RuntimeError(f"all instances failed ({last_err})")
+            errors.append(f"{label}: {_short_err(e)}")
+            log.warning("%s failed for @%s: %s", label, username, e)
+    raise RuntimeError("; ".join(errors))
 
 
 def parse_rss(raw, username, instance):
@@ -336,7 +414,7 @@ HELP = (
     "3. Use /add <code>username</code> channel\n"
     "/unsetchannel – unlink the channel\n"
     "You can also post <code>/add username</code> directly inside the channel.\n\n"
-    "/status – bot info"
+    "/test <code>username</code> – check which sources work\n/status – bot info"
 )
 
 
@@ -394,7 +472,7 @@ def handle_message(msg, is_channel_post=False):
         try:
             tweets = fetch_feed(u)
         except Exception as e:
-            return reply(f"❌ Couldn't load @{html.escape(u)} right now ({html.escape(str(e)[:120])}). "
+            return reply(f"❌ Couldn't load @{html.escape(u)} right now ({html.escape(str(e)[:400])}). "
                          "Check the username or try again later.")
         d = state.dest(dest_id, owner)
         d["subs"][u] = tweets[0].id if tweets else "0"  # start from "now", don't flood
@@ -434,12 +512,25 @@ def handle_message(msg, is_channel_post=False):
         try:
             tweets = fetch_feed(u)[:max(1, n)]
         except Exception as e:
-            return reply(f"❌ Couldn't load @{html.escape(u)} ({html.escape(str(e)[:120])})")
+            return reply(f"❌ Couldn't load @{html.escape(u)} ({html.escape(str(e)[:400])})")
         if not tweets:
             return reply("No posts found.")
         for t in reversed(tweets):
             post_tweet(chat_id, t)
         return
+
+    if cmd == "/test":
+        u = parse_username(args[0]) if args else None
+        if not u:
+            return reply("Usage: /test <code>username</code>")
+        lines = []
+        for label, fn in sources(u):
+            try:
+                n = len(fn())
+                lines.append(f"✅ {label}: {n} posts")
+            except Exception as e:
+                lines.append(f"❌ {label}: {_short_err(e)}")
+        return reply("<b>Source check for @%s</b>\n" % html.escape(u) + "\n".join(lines))
 
     if cmd == "/setchannel":
         if in_channel:
