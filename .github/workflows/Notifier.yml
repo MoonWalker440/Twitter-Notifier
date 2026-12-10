@@ -1,0 +1,37 @@
+name: Twitter Notifier
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"   # start a run every 5 minutes
+  workflow_dispatch:         # lets you start it manually from the Actions tab
+
+concurrency:
+  group: notifier
+  cancel-in-progress: false
+
+permissions:
+  contents: write            # needed to save data.json back to the repo
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run bot (about 4.5 minutes)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ALLOWED_USER_IDS: ${{ secrets.ALLOWED_USER_IDS }}
+          RUN_SECONDS: "270"
+          POLL_INTERVAL: "90"
+          DATA_FILE: data.json
+        run: python3 -u bot.py
+
+      - name: Save subscriptions
+        if: always()
+        run: |
+          git config user.name "notifier-bot"
+          git config user.email "notifier-bot@users.noreply.github.com"
+          git add data.json 2>/dev/null || true
+          git diff --cached --quiet || { git commit -m "Update state" && git push; }
