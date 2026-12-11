@@ -50,6 +50,9 @@ INSTANCES = [
 ]
 # 0 = run forever (VPS/Docker). >0 = run that many seconds then exit (GitHub Actions).
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", "0"))
+# fxtwitter-style instant view: Telegram builds a rich preview (media, video, quote) from this domain
+FX_DOMAIN = os.environ.get("FX_DOMAIN", "fxtwitter.com").strip() or "fxtwitter.com"
+FX_PREVIEW = os.environ.get("FX_PREVIEW", "1") != "0"
 MAX_PER_CYCLE = 5  # max new tweets sent per account per cycle (anti-flood)
 USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
@@ -134,8 +137,12 @@ def tg(method, _timeout=40, **params):
 
 
 def send(chat_id, text, **extra):
-    return tg("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
-              disable_web_page_preview=extra.pop("preview_off", True), **extra)
+    lp = extra.pop("link_preview", None)
+    if lp:
+        extra["link_preview_options"] = lp
+    else:
+        extra["disable_web_page_preview"] = extra.pop("preview_off", True)
+    return tg("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML", **extra)
 
 
 # --------------------------------------------------------------------------- #
@@ -343,16 +350,28 @@ def format_tweet(t):
     body = html.escape(t.text)
     if len(body) > 3300:
         body = body[:3300] + "…"
+    links = f'<a href="{t.link}">View on X</a>'
+    if FX_PREVIEW:
+        links += f' · <a href="{fx_link(t)}">Instant view</a>'
     return (
         f"{icon}<b>{html.escape(t.name)}</b> (@{html.escape(t.user)})\n\n"
         f"{body}\n\n"
-        f'<a href="{t.link}">View on X</a>'
+        f"{links}"
     )
+
+
+def fx_link(t):
+    return f"https://{FX_DOMAIN}/{t.user}/status/{t.id}"
 
 
 def post_tweet(chat_id, t, thread=None):
     text = format_tweet(t)
     kw = {"message_thread_id": thread} if thread else {}
+    if FX_PREVIEW:
+        # one text message; Telegram attaches the fxtwitter preview card (images, video, quotes)
+        send(chat_id, text, link_preview={"url": fx_link(t), "prefer_large_media": True,
+                                          "show_above_text": False}, **kw)
+        return
     if t.images and len(text) <= 1000:  # caption limit is 1024
         try:
             tg("sendPhoto", chat_id=chat_id, photo=t.images[0], caption=text, parse_mode="HTML", **kw)
