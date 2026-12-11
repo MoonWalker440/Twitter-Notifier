@@ -42,10 +42,30 @@ DEFAULT_INSTANCES = [  # from the cmj Nitter gist; instances behind Cloudflare/D
     "https://nitter.meowing.monster",
     "https://nitter.xitter.cc",
     "https://shi.meowing.de",
+    # from the Zedeus Nitter wiki (Cloudflare-fronted kareem.one and dead xcancel.com left out)
+    "https://nitter.privacyredirect.com",
+    "https://nuku.trabun.org",
+    "https://nitter.catsarch.com",
+    "https://nitter.poast.org",
 ]
 INSTANCES = [
     i.strip().rstrip("/")
     for i in os.environ.get("NITTER_INSTANCES", ",".join(DEFAULT_INSTANCES)).split(",")
+    if i.strip()
+]
+# Teapawt/Teapot frontends listed on d420.net: they have no RSS, so their profile pages are read instead.
+DEFAULT_HTML_INSTANCES = [
+    "https://teapawt.org",
+    "https://teapawt.net",
+    "https://teapaw.org",
+    "https://nitter.cf",
+    "https://xitter.cf",
+    "https://nitter.gq",
+    "https://xitter.gq",
+]
+HTML_INSTANCES = [
+    i.strip().rstrip("/")
+    for i in os.environ.get("TEAPOT_INSTANCES", ",".join(DEFAULT_HTML_INSTANCES)).split(",")
     if i.strip()
 ]
 # 0 = run forever (VPS/Docker). >0 = run that many seconds then exit (GitHub Actions).
@@ -265,17 +285,64 @@ def fetch_nitter(inst, username):
     return parse_rss(raw, username, inst)
 
 
+_ITEM_RE = re.compile(r'<div class="timeline-item\b[^>]*>')
+_TWEET_LINK_RE = re.compile(r'href="/([A-Za-z0-9_]+)/status/(\d+)')
+_CONTENT_RE = re.compile(r'<div class="tweet-content[^"]*"[^>]*>(.*?)</div>', re.S)
+_FULLNAME_RE = re.compile(r'class="fullname"[^>]*>(.*?)</a>', re.S)
+_STILL_RE = re.compile(r'class="still-image"[^>]*href="([^"]+)"')
+
+
+def parse_timeline_html(page, username, instance):
+    """Read a Nitter/Teapot-style profile page (no RSS needed). Markup follows Nitter's classes."""
+    chunks = _ITEM_RE.split(page)[1:]  # one chunk per tweet, in page order
+    out = {}
+    for ch in chunks:
+        m = _TWEET_LINK_RE.search(ch)
+        if not m:
+            continue  # "load more" or other non-tweet item
+        author, tid = m.group(1), m.group(2)
+        c = _CONTENT_RE.search(ch)
+        text, _ = html_to_text(c.group(1)) if c else ("", [])
+        fn = _FULLNAME_RE.search(ch)
+        name = html_to_text(fn.group(1))[0] if fn else author
+        img = _STILL_RE.search(ch)
+        images = []
+        if img:
+            u = html.unescape(img.group(1))
+            images = [instance + u if u.startswith("/") else u]
+        kind = "tweet"
+        if 'class="retweet-header"' in ch:
+            kind = "retweet"
+        elif 'class="replying-to"' in ch:
+            kind = "reply"
+        out[tid] = Tweet(tid, author, name or author, text, f"https://x.com/{author}/status/{tid}",
+                         images, kind, "")
+    if not out:
+        raise ValueError("no tweets in page")
+    return sorted(out.values(), key=lambda t: int(t.id), reverse=True)
+
+
+def fetch_html(inst, username):
+    req = urllib.request.Request(f"{inst}/{username}", headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        page = r.read(5_000_000).decode("utf-8", "replace")
+    return parse_timeline_html(page, username, inst)
+
+
 COOLDOWN = 600          # seconds to skip a source after it fails
 BAD_UNTIL = {}          # label -> unix time until which the source is skipped
 
 
 def sources(username, all_=False):
     """(label, callable) in the order they are tried: last-known-good first, then the
-    other instances in random order, X's embed last (it rate-limits shared IPs).
+    RSS instances in random order, then the Teapawt page readers, X's embed last (it rate-limits shared IPs).
     Sources that failed recently are skipped unless all_=True or nothing else is left."""
     inst = INSTANCES[:]
     random.shuffle(inst)
     out = [(urllib.parse.urlparse(i).hostname, (lambda i=i: fetch_nitter(i, username))) for i in inst]
+    hinst = HTML_INSTANCES[:]
+    random.shuffle(hinst)
+    out += [(urllib.parse.urlparse(i).hostname, (lambda i=i: fetch_html(i, username))) for i in hinst]
     out.append(("x-embed", lambda: fetch_syndication(username)))
     best = state.data.get("best")
     out.sort(key=lambda it: 0 if it[0] == best else 1)  # stable: keeps the shuffle for the rest
