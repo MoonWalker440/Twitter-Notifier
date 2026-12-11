@@ -35,7 +35,18 @@ jobs:
 
       - name: Build
         working-directory: ${{ steps.proj.outputs.root }}
-        run: gradle --no-daemon assembleDebug
+        run: |
+          set +e
+          gradle --no-daemon --console=plain assembleDebug 2>&1 | tee build.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            # put the real error where it is easy to see on a phone: top of the run page + summary
+            grep -E '^e: |error:|AAPT|What went wrong|Could not|Execution failed|Unresolved|FAILED' -A3 build.log | head -40 > errors.txt
+            { echo '### Build errors'; echo '```'; cat errors.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            msg=$(sed 's/%/%25/g' errors.txt | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Build errors::$msg"
+          fi
+          exit $code
 
       - uses: actions/upload-artifact@v4
         with:
