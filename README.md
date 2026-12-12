@@ -18,6 +18,18 @@ fxtwitter preview card (images, video, quotes).
   - **15 minutes or longer, battery saver:** Android wakes the app, it checks for a minute or so and stops.
     No notification, nothing runs in between, and it keeps working after a restart.
   - **Under 15 minutes, live mode:** a foreground service stays on with a notification. Faster, uses more battery.
+- **Per-account settings** (tap an account on Home): choose which Telegram targets it goes to, skip replies,
+  skip retweets, only posts with media, only posts containing certain words, skip posts containing certain words,
+  and pick the phone notification sound (default, silent, ringtone, alarm).
+- **Replies and quotes:** Telegram messages show "Replying to @name" and the quoted post.
+- **Import accounts:** paste a whole list of usernames or links at once.
+- **Control from Telegram:** add and remove accounts, change the interval, pause and more by messaging your bot.
+- **Quiet hours:** no checks at night (for example 23:00 to 07:00).
+- **Alerts when X can't be reached:** one phone notification after 3 failed checks in a row, and another when it works again.
+- **Source health page:** when each source last worked or failed, and which are being skipped.
+- **History:** the last 50 sent posts, with Resend and Open on X.
+- **Backup and restore:** to a file or as copied text. The bot token is never included.
+- **Home screen widget and quick settings tile:** start or stop XNotify with one tap and see the last check.
 - **Telegram:** channels, groups and topic (forum) groups, several targets at once, test message button.
 - **Hidden bot token:** once saved, the token is never shown again. You can only replace or remove it.
   It is also scrubbed from the log. Optional **Block screenshots** setting.
@@ -53,18 +65,54 @@ key is in the repo on purpose: this is a personal sideloaded app, so do not reus
 5. Press **Send test message to targets**. You should see ✅ in the Activity log.
 6. On **Home**, add the accounts you want, pick an interval, press **Start**.
    Old posts are not sent, only new ones from then on.
-7. Press **Allow background running** and choose *Allow*. On Xiaomi, Oppo, Vivo and similar phones, also turn on
+7. Optional: tap an account to choose its own targets, filters and sound.
+8. Press **Allow background running** and choose *Allow*. On Xiaomi, Oppo, Vivo and similar phones, also turn on
    *Autostart* for the app in system settings.
+
+## Control from Telegram
+
+1. Open **Telegram > Control from Telegram**, switch **Enable control** on.
+2. Send `/start` to your bot. It replies with your Telegram id. Type that id into **Allowed Telegram user ids**
+   (several ids can be separated by commas). Only these ids are obeyed; everyone else is ignored.
+3. XNotify must be running (Start). In **battery-saver mode** commands are answered at each check. Turn on
+   **Instant replies** to answer within seconds (this keeps a service running, so it uses more battery).
+4. Use a bot that nothing else is reading, for example not your old GitHub bot at the same time, or Telegram
+   reports a conflict.
+
+| Command | What it does |
+|---|---|
+| `/list` | followed accounts and their settings |
+| `/add name [name...]` | follow accounts (names or x.com links) |
+| `/remove name` | unfollow |
+| `/latest [name]` | show the newest post here |
+| `/now` | check all accounts now |
+| `/status` | what the app is doing |
+| `/interval 30m`, `/interval 3h`, `/interval 1d` | change the check interval |
+| `/pause` and `/resume` | stop or restart checking |
+| `/quiet on` or `/quiet off` | quiet hours |
+| `/targets` | Telegram targets |
+| `/id` | your Telegram id |
+
+## Widget and quick tile
+
+- **Widget:** long-press the home screen, choose Widgets, find XNotify. It shows the status and last check and has a
+  Start/Stop button.
+- **Quick settings tile:** pull down the notification shade, edit the tiles, and drag the XNotify tile in.
+  Tap it to start or stop.
+
+If Android refuses to start live mode from the widget or tile, open the app and press Start.
 
 ## Sidebar pages
 
 | Page | What it has |
 |---|---|
-| Home | Status card with Start/Stop, interval chips and custom interval, accounts |
-| Telegram | Hidden bot token, targets, test message, Instant view preview |
+| Home | Status card with Start/Stop, interval chips and custom interval, accounts (Edit, Remove, Import) |
+| Telegram | Hidden bot token, targets, test message, Instant view preview, control from Telegram |
 | Activity log | What the app did, Copy and Clear |
+| History | The last 50 sent posts, Resend, Open on X |
+| Source health | Each source with when it last worked or failed |
 | Tools | Test sources, send the latest post now, check all accounts now |
-| Settings | Theme (System, Light, Dark AMOLED), Material You, privacy, phone notifications |
+| Settings | Theme, Material You, privacy, quiet hours, phone notifications, failure alerts, backup and restore |
 | Advanced sources | Your own Nitter and Teapawt lists (optional) |
 | About | How the modes work, tips |
 
@@ -74,6 +122,8 @@ key is in the repo on purpose: this is a personal sideloaded app, so do not reus
   `HTTP 429` means rate-limited, "bad/blocked response" means the site returned a web page instead of the feed.
 - **Checks come late:** Android delays background work when the phone is idle. Allow background running and
   choose *Unrestricted* battery for the app.
+- **Telegram commands get no answer:** check the id is in the allowed list, control is enabled, the app is running,
+  and read the Activity log for a "Telegram control" error (a conflict means another program reads the same bot).
 - **Nothing is sent after Start:** the first check only remembers the newest post of each account. New posts after
   that are sent.
 
