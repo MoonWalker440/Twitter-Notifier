@@ -110,11 +110,27 @@ If Android refuses to start live mode from the widget or tile, open the app and 
 | Telegram | Hidden bot token, targets, test message, Instant view preview, control from Telegram |
 | Activity log | What the app did, Copy and Clear |
 | History | The last 50 sent posts, Resend, Open on X |
-| Source health | Each source with when it last worked or failed |
-| Tools | Test sources, send the latest post now, check all accounts now |
-| Settings | Theme, Material You, privacy, quiet hours, phone notifications, failure alerts, backup and restore |
+| Source health | Each source with when it last worked or failed, auto-update of the source list |
+| Statistics | Posts per day (14 days), per account, source success rates |
+| Tools | Test sources, send latest post, check now, retry queued posts, send digest now, Setup check |
+| Settings | Daily digest time, theme, Material You, privacy, quiet hours, phone notifications, failure alerts, backup and restore |
 | Advanced sources | Your own Nitter and Teapawt lists (optional) |
 | About | How the modes work, tips |
+
+## New in 4.0
+
+- **Smarter sources:** sources are ranked by their recent success rate; once a day the app reads public Nitter lists,
+  tests the addresses and keeps the working ones (Source health > Update source list now).
+- **Catch-up limit** per account (newest 1/3/5/10 after a gap) and **check frequency** per account (1 h ... 24 h).
+- **Retry queue:** posts that Telegram refused are kept up to 48 h and retried at the next check.
+- **Duplicate guard**, **thread merging** (own replies become one message), **message styles** (Full / Compact / Minimal),
+  optional **translation** (post text is sent to Google Translate), **urgent words** (alarm sound + 🚨).
+- **Groups:** give accounts a group name, then edit a whole group at once. **Mute** one account for 1 h / 24 h / 7 days
+  (also `/mute name 3h`, `/unmute name`).
+- **Buttons under posts** (Mute 24h, Unfollow) - need Control from Telegram to be on.
+- **Daily digest:** accounts marked "daily digest" are sent as one message at a set time (`/digest` sends it now).
+- **Get started** checklist on Home, **Setup check** (Tools), **Statistics** page.
+- **Share to XNotify:** share an x.com link from any app to follow that account.
 
 ## Troubleshooting
 
